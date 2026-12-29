@@ -3,6 +3,7 @@ import os
 import queue
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -10,16 +11,43 @@ NODE_ID = os.environ["NODE_ID"]  # e.g. "node-a"
 PEERS = [p for p in os.environ.get("PEERS", "").split(",") if p]
 
 
+def normalize_vc(vc: dict) -> dict:
+    return {k: int(v) for k, v in (vc or {}).items() if int(v) > 0}
+
+
+def vc_eq(a: dict, b: dict) -> bool:
+    return a == b
+
+
+def vc_before(a: dict, b: dict) -> bool:
+    """True, если a строго раньше b (все счётчики a <= b и хотя бы один строго меньше)."""
+    keys = a.keys() | b.keys()
+    strictly_less = False
+    for k in keys:
+        va = a.get(k, 0)
+        vb = b.get(k, 0)
+        if va > vb:
+            return False
+        if va < vb:
+            strictly_less = True
+    return strictly_less
+
+
 class State:
     def __init__(self):
         self.lock = threading.Lock()
+        # --- Chat (Parts 1-3) ---
         self.lamport = 0
-        self.vc = {}                # {"node-a": 2, "node-b": 1}
+        self.vc = {}
         self.seq = 0
-        self.messages = []          # доставленные сообщения для /log
-        self.known_ids = set()      # id всех принятых (доставленных или в pending) сообщений
-        self.delivered_counts = {}  # сколько сообщений от каждой ноды уже доставлено в log
-        self.pending = []           # буфер сообщений, ожидающих причинные зависимости
+        self.messages = []
+        self.known_ids = set()
+        self.delivered_counts = {}
+        self.pending = []
+
+        # --- Replicated KV Store (Part 4) ---
+        self.kv = {}           # key -> [{"value": ..., "vc": {...}}, ...]
+        self.kv_counters = {}  # key -> максимальный счётчик, выданный NODE_ID для этого ключа
 
     def _can_deliver(self, seen: dict) -> bool:
         for node_id, count in seen.items():
@@ -28,7 +56,6 @@ class State:
         return True
 
     def _deliver(self, msg: dict):
-        # Обновляем часы Лампорта и векторные часы в момент показа (доставки)
         self.lamport = max(self.lamport, msg["lamport"]) + 1
         for k, v in msg["vc"].items():
             if v > self.vc.get(k, 0):
@@ -57,6 +84,22 @@ class State:
                     still_pending.append(msg)
             self.pending = still_pending
 
+    def apply_kv(self, key: str, value, vc: dict):
+        vc = normalize_vc(vc)
+        if vc.get(NODE_ID, 0) > self.kv_counters.get(key, 0):
+            self.kv_counters[key] = vc[NODE_ID]
+
+        versions = self.kv.get(key, [])
+        # Игнорируем дубликат или версию, которую уже перекрыла более новая
+        for existing in versions:
+            if vc_eq(existing["vc"], vc) or vc_before(vc, existing["vc"]):
+                return
+
+        # Оставляем только те существующие версии, которые не оказались строго раньше новой
+        kept = [existing for existing in versions if not vc_before(existing["vc"], vc)]
+        kept.append({"value": value, "vc": vc})
+        self.kv[key] = kept
+
 
 state = State()
 peer_queues = {peer: queue.Queue() for peer in PEERS}
@@ -81,7 +124,7 @@ def peer_worker(peer: str, q: queue.Queue):
                     if 200 <= resp.status < 300:
                         break
             except Exception:
-                time.sleep(0.15)
+                time.sleep(0.1)
 
 
 for _peer, _q in peer_queues.items():
@@ -106,17 +149,53 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(length) or "{}")
 
+    def _kv_key(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/kv/") and len(path) > 4:
+            return urllib.parse.unquote(path[4:])
+        return None
+
     def do_GET(self):
-        if self.path == "/health":
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        if self.path == "/log":
+        if path == "/log":
             with state.lock:
                 msgs = list(state.messages)
             return self.reply(200, {"messages": msgs})
+
+        key = self._kv_key()
+        if key is not None:
+            with state.lock:
+                versions = [
+                    {"value": v["value"], "vc": dict(v["vc"])}
+                    for v in state.kv.get(key, [])
+                ]
+            return self.reply(200, {"versions": versions})
+
+        self.reply(404, {"error": "not implemented"})
+
+    def do_PUT(self):
+        key = self._kv_key()
+        if key is not None:
+            data = self.body()
+            value = data["value"]
+            context = normalize_vc(data.get("context", {}))
+            with state.lock:
+                next_cnt = max(state.kv_counters.get(key, 0), context.get(NODE_ID, 0)) + 1
+                state.kv_counters[key] = next_cnt
+                new_vc = dict(context)
+                new_vc[NODE_ID] = next_cnt
+                state.apply_kv(key, value, new_vc)
+                payload = {"key": key, "value": value, "vc": dict(new_vc)}
+            broadcast("/internal/kv", payload)
+            return self.reply(200, {"value": value, "vc": new_vc})
+
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        if self.path == "/say":
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/say":
             data = self.body()
             with state.lock:
                 seen = dict(state.delivered_counts)
@@ -140,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
             broadcast("/internal/chat", payload)
             return self.reply(200, entry)
 
-        if self.path == "/internal/chat":
+        if path == "/internal/chat":
             payload = self.body()
             msg_id = payload["id"]
             with state.lock:
@@ -150,9 +229,12 @@ class Handler(BaseHTTPRequestHandler):
                     state.drain_pending()
             return self.reply(200, {"ok": True})
 
-        self.reply(404, {"error": "not implemented"})
+        if path == "/internal/kv":
+            payload = self.body()
+            with state.lock:
+                state.apply_kv(payload["key"], payload["value"], payload["vc"])
+            return self.reply(200, {"ok": True})
 
-    def do_PUT(self):
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
